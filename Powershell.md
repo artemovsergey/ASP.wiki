@@ -1,5 +1,3 @@
-# PowerShell
-
 - для 7 версии
 
 notepad $Profile
