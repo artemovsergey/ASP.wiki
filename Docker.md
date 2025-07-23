@@ -1,3 +1,13 @@
+# Переменные окружения
+
+file.env
+```
+TICTACTOE_BOARD_SIZE=3
+TICTACTOE_LINE_TO_WIN=3
+TICTACTOE_CHANCE=50
+TICTACTOE_NUMBER_STEP=2
+```
+
 # Команды 
 
 - docker network ls
