@@ -1,3 +1,10 @@
+# Initial DbSet
+
+```Csharp
+public DbSet<User> Users => Set<User>();
+```
+
+
 # Converters
 
 ```Csharp
@@ -13,6 +20,17 @@ public class DateTimeToCharConverter : ValueConverter<DateTime, string>
 ```
 
 # Configuration
+
+
+```Csharp
+ protected override void OnModelCreating(ModelBuilder modelBuilder)
+    {
+        modelBuilder.ApplyConfiguration(new GameMapping());
+        // modelBuilder.ApplyConfiguration(new UserMapping());
+        
+        base.OnModelCreating(modelBuilder);
+    }
+```
 
 ```Csharp
 public class GameMapping : IEntityTypeConfiguration<Game>
