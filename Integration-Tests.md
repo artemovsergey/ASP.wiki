@@ -1,5 +1,6 @@
 # Testcontainers
 
+```Csharp
 using System.Threading.Tasks;
 using Microsoft.EntityFrameworkCore;
 using Testcontainers.PostgreSql;
@@ -77,3 +78,4 @@ public class GameRepositoryIntegrationTests : IAsyncLifetime
         Assert.Equal(5, games.Count());
     }
 }
+```
