@@ -1,4 +1,4 @@
-# FluetnAPI
+# FluentAPI
 
 ## OnModelCreating
 
