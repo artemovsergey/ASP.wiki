@@ -327,3 +327,50 @@ public class EditRepositoryHandler : IRequestHandler<EditRepositoryRequest, Edit
     }
 }
 ```
+
+### Requests
+
+```Csharp
+public record AddRepositoryRequest(Repository repo) : IRequest<AddRepositoryRequest.Response>
+{
+    public Repository Repository = repo;
+    public const string RouteTemplate = "/api/Repository";
+    public record Response(Repository repo);
+}
+
+public class AddRepositoryRequestValidator :  AbstractValidator<AddRepositoryRequest>
+{
+    private readonly ProjectStoreContext _context;
+    public AddRepositoryRequestValidator(ProjectStoreContext context)
+    {
+        _context = context;
+        RuleFor(v => v.Repository.Name)
+            .NotEmpty().WithMessage("Name is required");
+    }
+}
+
+public class DeleteRepositoryRequest(Repository repo) : IRequest<DeleteRepositoryRequest.Response>
+{
+    public Repository Repository = repo;
+    public record Response(bool Result);
+}
+
+public class EditRepositoryRequest(Repository repo) : IRequest<EditRepositoryRequest.Response>
+{
+    public string RouteTemplate = "/api/Repository";
+
+    public Repository Repository = repo;
+    public record Response(Repository repo);
+}
+
+public record RepositoryRequest(string? sortColumn,
+                                string? sortOrder,
+                                int pageIndex,
+                                int pageSize,
+                                string? filterColumn,
+                                string? filterQuery) : IRequest<RepositoryRequest.Response>
+{
+    public record Response(ApiResult<Repository> result);
+}
+
+```
