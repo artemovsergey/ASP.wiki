@@ -1,1 +1,1 @@
-Welcome to the ASP wiki!
+Технический журнал ASP Core
