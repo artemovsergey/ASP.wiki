@@ -3573,3 +3573,782 @@ public interface IOutputQueueRepository: IRepository
 который добавляет поддержку всех типов NetTopolgySuite в Entity Framework Core. Затем необходимо
 объявить использование NetTopolgySuite в файле Extensions -> DBExtensions.cs:
 
+```csarp
+options.UseSqlServer(connectionString,
+ b => {
+ b.MigrationsAssembly("DBDriver");
+ // added code
+ b.UseNetTopologySuite();
+ }));
+```
+
+Теперь мы можем определить все необходимые нам сущности в папке Entities:
+
+Route offer:
+internal class RouteOffer: IRouteOfferState
+{
+ public Guid Id { get; set; }
+ public LineString Path { get; set; } = null!;
+ public DateTime When { get; set; }
+ public UserBasicInfo User { get; set; } = null!;
+ public RouteStatus Status { get; set; }
+ public ICollection<RouteRequest> Requests { get; set; } = null!;
+ public long TimeStamp { get; set; }
+}
+• Route request:
+internal class RouteRequest: IRouteRequestState
+{
+ public Guid Id { get; set; }
+ public TownBasicInfo Source { get; set; }=null!;
+ public TownBasicInfo Destination { get; set; } = null!;
+ public DateTime WhenStart { get; set; }
+ public DateTime WhenEnd { get; set; }
+ public long TimeStamp { get; set; }
+ public UserBasicInfo User { get; set; } = null!;
+ public Guid? RouteId { get; set; }
+ public RouteOffer? Route { get; set; }
+
+}
+• Queue item:
+internal class OutputQueueItem: IQueueItemState
+{
+ public Guid Id { get; set; }
+ public int MessageCode { get; set; }
+ public string MessageContent { get; set; } = null!;
+ public DateTime ReadyTime { get; set; }
+}
+
+Затем в файле MainDBContext.cs необходимо добавить соответствующие коллекции:
+
+```csharp
+public DbSet<RouteRequest> RouteRequests { get; set; } = null!;
+public DbSet<RouteOffer> RouteOffers { get; set; } = null!;
+public DbSet<OutputQueueItem> OutputQueueItems { get; set; } = null!;
+```
+
+Наконец, в методе OnModelCreating того же файла мы должны объявить связь между RouteOffer и RouteRequest:
+
+```csharp
+builder.Entity<RouteOffer>().HasMany(m => m.Requests)
+ .WithOne(m => m.Route)
+ .HasForeignKey(m => m.RouteId)
+ .OnDelete(DeleteBehavior
+```
+
+Мы также должны объявить некоторые индексы и использование объектов-значений (с их индексами) с OwnsOne:
+
+```csharp
+builder.Entity<RouteRequest>().OwnsOne(m => m.Source);
+builder.Entity<RouteRequest>().OwnsOne(m => m.Destination);
+builder.Entity<RouteRequest>().OwnsOne(m => m.User);
+builder.Entity<RouteRequest>().HasIndex(m => m.WhenStart);
+builder.Entity<RouteRequest>().HasIndex(m => m.WhenEnd);
+builder.Entity<RouteOffer>().OwnsOne(m => m.User);
+builder.Entity<RouteOffer>().HasIndex(m => m.When);
+builder.Entity<RouteOffer>().HasIndex(m => m.Status);
+builder.Entity<OutputQueueItem>().HasIndex(m => m.ReadyTime);
+```
+
+Теперь перейдем к реализации всех репозиториев.
+
+## Реализация IOutputQueueRepository
+Все реализации репозиториев следуют одному и тому же базовому шаблону:
+
+```csharp
+internal class OutputQueueRepository(IUnitOfWork uow) :
+IOutputQueueRepository
+{
+ readonly MainDbContext ctx = (uow as MainDbContext)!;
+ public void Confirm(Guid[] ids)
+ …
+ public QueueItem New<T>(T item, int messageCode)
+ …
+ public async Task<IList<QueueItem>> Take(int N, TimeSpan requeueAfter)
+ …
+}
+}
+```
+
+Они берут IUnitOfWork из своего основного конструктора и преобразуют его в контекст базы данных.
+Реализация метода New выглядит следующим образом:
+
+```csharp
+public QueueItem New<T>(T item, int messageCode)
+{
+ var entity = new OutputQueueItem()
+ {
+ Id = Guid.NewGuid(),
+ MessageCode = messageCode,
+ MessageContent = JsonSerializer.Serialize(item)
+ };
+ var res = new QueueItem(entity);
+ ctx.OutputQueueItems.Add(entity);
+ return res;
+}
+```
+Реализация Confirm также проста:
+
+```csharp
+public void Confirm(Guid[] ids)
+{
+ var entities = ctx.ChangeTracker.Entries<OutputQueueItem>()
+ .Where(m => ids.Contains(m.Entity.Id)).Select(m => m.Entity);
+ ctx.OutputQueueItems.RemoveRange(entities);
+}
+```
+
+Он использует трекер изменений, чтобы получить все уже загруженные сущности с заданными идентификаторами.
+Реализация Take немного сложнее, поскольку требует транзакции для обработки
+конкуренции между различными репликами микросервисов, поскольку все они используют одну и ту же базу данных:
+
+```csharp
+public async Task<IList<QueueItem>> Take(int N, TimeSpan requeueAfter)
+{
+ List<OutputQueueItem> entities;
+ using (var tx =
+ await ctx.Database.BeginTransactionAsync(IsolationLevel.
+ Serializable))
+ {
+var now = DateTime.Now;
+ entities = await ctx.OutputQueueItems.Where(m => m.ReadyTime <=
+ now)
+ .OrderBy(m => m.ReadyTime)
+ .Take(N)
+ .ToListAsync();
+ if (entities.Count > 0)
+ {
+ foreach (var entity in entities)
+ { entity.ReadyTime = now + requeueAfter; }
+ await ctx.SaveChangesAsync();
+ await tx.CommitAsync();
+ }
+ return entities.Select(m => new QueueItem(m)).ToList();
+ }
+}
+```
+После извлечения всех сущностей ReadyTime перемещается в будущее, чтобы предотвратить их использование
+другими репликами до истечения requeueAfter, после чего они снова становятся доступными, если не были удалены
+Confirm. Таким образом, если все стратегии повторных попыток и прерывания цепи не привели к успешной передаче, та же операция может быть повторена после requeueAfter. Как чтение, так и обновление должны быть частью
+одной и той же сериализуемой транзакции, чтобы предотвратить вмешательство со стороны других реплик.
+
+
+## Реализация IRouteRequestRepository
+Структура репозитория полностью аналогична структуре предыдущего репозитория:
+
+```csharp
+internal class RouteRequestRepository(IUnitOfWork uow) :
+IRouteRequestRepository
+{
+ readonly MainDbContext ctx = (uow as MainDbContext)!;
+ public async Task DeleteBefore(DateTime milestone)
+ …
+ public async Task<RouteRequestAggregate?> Get(Guid id)
+ …
+ public async Task<IList<RouteRequestAggregate>> GetInRoute(Guid
+ routeId)
+ …
+public async Task<IList<RouteRequestAggregate>> GetMatch(
+ IEnumerable<Coordinate> geometry, DateTime when,
+ double distance, int maxResults)
+ …
+ public RouteRequestAggregate New(Guid id,
+ TownBasicInfo source, TownBasicInfo destination,
+ TimeInterval when, UserBasicInfo user)
+ …
+}
+```
+Метод DeleteBefore легко реализуется с помощью недавнего расширения ExecuteDeleteAsync Entity
+Framework Core:
+
+```csharp
+public async Task DeleteBefore(DateTime milestone)
+{
+ await ctx.RouteRequests.Where(m => m.WhenEnd < milestone).
+ExecuteDeleteAsync();
+}
+```
+В следующих блоках кода мы видим новый метод:
+
+```csharp
+public RouteRequestAggregate New(Guid id, TownBasicInfo source,
+TownBasicInfo destination, TimeInterval when, UserBasicInfo user)
+{
+ var entity = new RouteRequest()
+ {
+ Id = id,
+ Source = source,
+ Destination = destination,
+ WhenStart = when.Start,
+ WhenEnd = when.End,
+ User = user
+ };
+ var res = new RouteRequestAggregate(entity);
+ res.AddDomainEvent(new
+NewMatchCandidateEvent<RouteRequestAggregate>(res));
+ ctx.RouteRequests.Add(entity);
+return res;
+}
+```
+
+Он создает сущность Entity Framework Core, добавляет ее в ctx.RouteRequests и использует ее в качестве состояния
+для создания RouteRequestAggregate. Он также добавляет событие NewMatchCandidateEvent<RouteRequestAggre
+gate> в агрегат. Связанный обработчик событий будет заниматься поиском всех маршрутов, которые
+соответствуют запросу, и созданием выходного сообщения для каждого из них. NewMatchCandidateEvent<T>
+определено в папке Events проекта RoutesPlanningDomainLayer следующим образом:
+
+```csharp
+public class NewMatchCandidateEvent<T>(T matchCandidate):
+ IEventNotification
+{
+ public T MatchCandidate => matchCandidate;
+}
+```
+
+Все остальные методы содержат довольно стандартный код Entity Framework Core, поэтому мы опишем здесь
+только метод GetMatch, поскольку он использует специальные расширения запросов Entity Framework.
+Код всех остальных методов доступен в папке ch07 репозитория GitHub книги (https://
+github.com/PacktPublishing/Practical-Serverless-and-Microservices-with-Csharp):
+
+```csharp
+public async Task<IList<RouteRequestAggregate>> GetMatch(
+ IEnumerable<Coordinate> geometry, DateTime when,
+ double distance, int maxResults)
+{
+ var lineString = new LineString(geometry.ToArray())
+ { SRID = GeometryConstants.DefaultSRID };
+ var entities = await ctx.RouteRequests.Where(m =>
+ m.RouteId == null &&
+ when <= m.WhenEnd && when >= m.WhenStart &&
+ lineString.Distance(m.Source.Location) < distance &&
+ lineString.Distance(m.Destination.Location) < distance)
+ .Select(m => new
+ {
+ Distance = lineString.Distance(m.Source.Location),
+ Entity = m
+ })
+ .OrderBy(m => m.Distance)
+Take(maxResults).ToListAsync();
+ return entities
+ .Select(m => new RouteRequestAggregate(m.Entity))
+ .ToList();
+}
+```
+
+Сначала мы создаем геометрию LineString из маршрута, а затем запускаем запрос.
+Условие Where сначала ограничивает поиск запросами, которые еще не привязаны к другим маршрутам.
+Затем оно проверяет совместимость по времени и, наконец, совместимость по расстоянию с помощью LineString.
+Метод Distance. Все геометрические объекты имеют метод Distance, поэтому мы можем выполнять геометрические
+запросы с участием любого типа геометрического объекта.
+Наконец, мы возвращаем анонимный объект с расстоянием и извлеченной сущностью. Таким образом,
+мы можем сортировать данные по расстоянию и извлекать лучшие совпадения maxResults.
+
+## Реализация IRouteOfferRepository
+Снова, структура репозитория такая же, как и у всех предыдущих репозиториев:
+
+```csharp
+internal class RouteOfferRepository(IUnitOfWork uow) :
+IRouteOfferRepository
+{
+ readonly MainDbContext ctx = (uow as MainDbContext)!;
+ public async Task DeleteBefore(DateTime milestone)
+ …
+ public async Task<RouteOfferAggregate?> Get(Guid id)
+ …
+ public async Task<IList<RouteOfferAggregate>> GetMatch(
+ Point source, Point destination, TimeInterval when,
+ double distance, int maxResults)
+ …
+ public RouteOfferAggregate New(Guid id, Coordinate[] path,
+ UserBasicInfo user, DateTime When)
+ …
+}
+```
+
+Метод DeleteBefore аналогичен методу предыдущего репозитория:
+
+```csharp
+public async Task DeleteBefore(DateTime milestone)
+{
+ await ctx.RouteOffers.Where(m => m.When < milestone).
+ExecuteDeleteAsync();
+}
+```
+
+Новый метод также аналогичен методу репозитория запросов, но он генерирует событие
+NewMatchCandidateEvent< RouteOfferAggregate>, обработчик которого ищет подходящие
+запросы.
+Опять же, мы описываем только метод GetMatch, поскольку все остальные методы являются довольно стандартными:
+
+```csharp
+public async Task<IList<RouteOfferAggregate>> GetMatch(
+ Point source, Point destination,
+ TimeInterval when, double distance, int maxResults)
+{
+ var entities = await ctx.RouteOffers.Where(m =>
+ m.Status == RouteStatus.Open &&
+ m.When <= when.End && m.When >= when.Start &&
+ source.Distance(m.Path) < distance)
+ .Select(m => new
+ {
+ Distance = source.Distance(m.Path),
+ Entity = m
+ })
+ .OrderBy(m => m.Distance)
+ .Take(maxResults).ToListAsync();
+ return entities
+ .Select(m => new RouteOfferAggregate(m.Entity))
+ .ToList();
+}
+```
+
+Условие Where сначала ограничивает поиск только всеми открытыми маршрутами. Затем оно проверяет ограничения по времени и расстоянию,
+как и в том же методе GetMatch предыдущего репозитория. Кроме того, сортировка такая же,
+как и в предыдущем репозитории.
+Определив все, мы можем перейти к миграции.
+
+
+## Создание миграций и баз данных
+Перед генерацией миграций базы данных мы должны реализовать интерфейс IDesignTimeDbContextFactory
+<MainDbContext> внутри драйвера базы данных. Все инструменты миграции ищут эту реализацию, чтобы создать экземпляр MainDbContext, необходимый для получения информации как о конфигурации базы данных,
+ так и о строке подключения к базе данных. Поэтому давайте добавим класс LibraryDesignTimeDbC
+ontextFactory в корень проекта RoutesPlanningDBDriver:
+
+```csharp
+internal class LibraryDesignTimeDbContextFactory :
+ IDesignTimeDbContextFactory<MainDbContext>
+{
+ private const string connectionString =
+ @"Server=<your sql server instance name>;Database=RoutesPlanning;
+ User Id=sa;Password=<your password>;Trust Server Certificate=True;
+ MultipleActiveResultSets=true ";
+ public MainDbContext CreateDbContext(string[] args)
+ {
+ var builder = new DbContextOptionsBuilder<MainDbContext>();
+ builder.UseSqlServer(
+ connectionString,
+ x => x.UseNetTopologySuite());
+ return new MainDbContext(builder.Options);
+ }
+}
+```
+
+Замените заполнители, которые я оставил в строке, на имя вашего экземпляра SQL Server и пароль. Самый простой способ получить строку подключения — подключиться к базе данных из
+Visual Studio, а затем скопировать строки подключения из вкладки «Свойства». Не
+забудьте, что вы не можете использовать базу данных SQL, установленную с Visual Studio, поскольку она не может прослушивать
+TCP/IP-соединения, поэтому к ней нельзя получить доступ из образов Docker.
+Теперь мы также можем добавить строку подключения к SQL Server, которую мы оставили пустой в launchSettings.json:
+
+```
+"ConnectionStrings__DefaultConnection":
+ "Server=host.docker.internal;Database=RoutesPlanning;User Id=sa;
+ Password=<our password>;Trust Server
+Certificate=True;MultipleActiveResultSets=true"
+```
+
+Повторно введите свой пароль. host.docker.internal — это сетевое имя вашего компьютера для разработки, на котором установлен Docker или локальный симулятор Kubernetes. Используйте его, если вы выполнили прямую
+установку на свой компьютер или запустили образ SQL Server Docker на своем компьютере. Замените
+его соответствующим именем, если вы используете облачный или другой сетевой экземпляр.
+Теперь сделаем RoutesPlanningDBDriver нашим стартовым проектом Visual Studio и выберем его в
+консоли диспетчера пакетов Visual Studio:
+
+<img width="1000" height="87" alt="image" src="https://github.com/user-attachments/assets/e53044b5-20f5-4c4e-99e9-0b3132d96307" />
+Figure 7.5: Selecting the project in Package Manager Console
+
+Мы готовы выполнить нашу первую миграцию в консоли Package Manager Console:
+
+```
+Add-Migration initial
+```
+
+Если предыдущая команда выполнилась успешно, вы можете создать базу данных с помощью следующей команды:
+
+```
+Update-Database
+```
+
+Готово! Теперь мы можем перейти к реализации всех обработчиков команд и событий.
+
+## Службы приложения: определение всех обработчиков команд и событий
+В этом разделе мы определим все необходимые обработчики команд и событий. Перед тем как начать,
+нам нужно добавить ссылку на пакеты Microsoft.Extensions.Configuration.Abstractions и
+Microsoft.Extensions.Configuration.Binder в проект RoutesPlanningAppli
+cationServices. Таким образом, мы позволяем всем обработчикам получать данные конфигурации от
+механизма впрыска зависимостей через интерфейс IConfiguration.
+Все конструкторы обработчиков команд требуют некоторых интерфейсов репозитория, IUnitofWork для завершения
+изменений и обработки транзакций, а также экземпляр EventMediator для запуска всех событий,
+добавленных к агрегатам.
+
+Мы не будем описывать все обработчики, а только те, которые имеют дидактическую ценность. Полный код можно найти
+в папке ch07 репозитория GitHub книги (https://github.com/PacktPublishing/
+Practical-Serverless-and-Microservices-with-Csharp).
+Все обработчики команд, которые обрабатывают сообщения, мы поместим в папку CommandHandlers -> Messages
+.
+Начнем с обработчика RouterOfferMessage:
+
+```csharp
+internal class RouterOfferMessageHandler(
+ IRouteOfferRepository repo,
+ IUnitOfWork uow,
+ EventMediator mediator
+ ) : ICommandHandler<MessageCommand<RouteOfferMessage>>
+{
+ public async Task HandleAsync(MessageCommand<RouteOfferMessage>
+ command)
+ {
+ var message = command.Message;
+ var toCreate = repo.New(message.Id,
+ message.Path!.Select(m =>
+ new Coordinate(m.Location!.Longitude, m.Location.Latitude)).
+ ToArray(),
+ new UserBasicInfo { Id = message.User!.Id,
+ DisplayName = message.User.DisplayName! },
+ message.When!.Value
+ );
+ if (toCreate.DomainEvents != null && toCreate.DomainEvents.Count >
+ 0)
+ await mediator.TriggerEvents(toCreate.DomainEvents);
+ try
+ {
+ await uow.SaveEntitiesAsync();
+ }
+ catch (ConstraintViolationException) { }
+ }
+}
+```
+
+Обработчик извлекает из сообщения все данные, необходимые для создания нового агрегата, а затем
+передает их методу New репозитория. Затем он проверяет, содержит ли созданный агрегат события, и использует экземпляры EventMediator для запуска всех связанных обработчиков событий.
+ConstraintViolationException создается реализацией IUnitOdWork в случае
+нарушения уникальности ключа. В нашем случае это исключение может быть сгенерировано только при получении дубликата
+RouterOfferMessage. Поэтому мы просто фиксируем его и ничего не делаем, поскольку дубликаты сообщений
+должны игнорироваться.
+RouteRequestMessageHandler полностью аналогичен, поэтому мы не будем его описывать.
+Перейдем к обработчику RouteClosedAbortedMessage:
+
+```csharp
+public async Task HandleAsync(MessageCommand<RouteClosedAbortedMessage>
+command)
+ {
+ var message = command.Message;
+ await uow.StartAsync(System.Data.IsolationLevel.Serializable);
+ try
+ {
+ var route = await repo.Get(message.RouteId);
+ if (route is not null)
+ {
+ if(!message.IsAborted)
+ {
+ if(route.Status != RouteStatus.Open)
+ {
+ await uow.RollbackAsync();
+ return;
+ }
+ else route.Close();
+ }
+ else
+ {
+ if(route.Status == RouteStatus.Aborted)
+ {
+ await uow.RollbackAsync();
+ return;
+ }
+ else route.Abort();
+ }
+if (route.DomainEvents != null && route.DomainEvents.Count
+ > 0)
+ mediator.Equals(route.DomainEvents);
+ await uow.SaveEntitiesAsync();
+ await uow.CommitAsync();
+ }
+ else
+ {
+ await uow.RollbackAsync();
+ return;
+ }
+ }
+ catch
+ {
+ await uow.RollbackAsync();
+ throw;
+ }
+
+ }
+}
+
+```
+
+Вся операция заключена в сериализуемую транзакцию, чтобы избежать конфликтов с другими
+репликами микросервиса, которые могут получить более старые или будущие сообщения, касающиеся того же предложения маршрута.
+Фактически, они могут изменить ту же сущность после ее чтения, но до ее изменения.
+Сериализуемая транзакция предотвращает такую возможность.
+Если мы не находим сущность, мы ничего не делаем и просто прерываем транзакцию. Фактически, такая ситуация может произойти только в том случае, если маршрут истек и был удален. Однако, если сущности удаляются
+по прошествии достаточного времени после истечения их срока действия, это должно быть практически невозможным событием.
+Если в сообщении указано, что маршрут должен быть закрыт, мы переводим агрегат в закрытое состояние,
+вызывая Close() только в том случае, если агрегат все еще открыт. Фактически, если он уже закрыт или прерван,
+это будет старое сообщение или дубликат, который необходимо игнорировать.
+Аналогично, если в сообщении указано, что маршрут должен быть прерван, оно обрабатывается только в том случае, если
+агрегат еще не находится в прерванном состоянии.
+Наконец, в случае ошибок мы прерываем транзакцию и повторно выбрасываем исключение, поэтому сообщение
+не будет подтверждено и будет обработано повторно позднее, возможно, другой
+репликой.
+
+Теперь перейдем к обработчику RouteExtendedMessage:
+
+```csharp
+internal class RouteExtendedMessageHandler(
+ IRouteOfferRepository repo,
+ IUnitOfWork uow,
+ EventMediator mediator
+ ) : ICommandHandler<MessageCommand<RouteExtendedMessage>>
+{
+ public async Task HandleAsync(MessageCommand<RouteExtendedMessage>
+command)
+ {
+ var message = command.Message;
+ await uow.StartAsync(System.Data.IsolationLevel.Serializable);
+ try
+ {
+ var route = await repo.Get(message.ExtendedRoute!.Id);
+ if (route is not null && route.TimeStamp != message.TimeStamp)
+ {
+ route.Extend(message.TimeStamp,
+ message.AddedRequests!.Select(m => m.Id),
+ message.ExtendedRoute.Path!
+ .Select(m => new Coordinate(m.Location!.Longitude,
+ m.Location.Latitude)).ToArray(),message.
+ Closed);
+ if (route.DomainEvents != null && route.DomainEvents.Count
+ > 0)
+ mediator.Equals(route.DomainEvents);
+ await uow.SaveEntitiesAsync();
+ await uow.CommitAsync();
+ }
+ else
+ {
+ await uow.RollbackAsync();
+ return;
+ }
+ }
+ catch
+ {
+await uow.RollbackAsync();
+ throw;
+ }
+ }
+}
+```
+
+Кроме того, в этом случае, поскольку обработчик команд выполняет как чтение, так и изменение, нам нужна
+явно заданная транзакция.
+Опять же, если сущность не найдена, мы ничего не делаем по тем же причинам, что и в случае с предыдущим обработчиком. Мы также ничего не делаем, если временная метка сообщения идентична той, что содержится в сущности,
+поскольку в этом случае сообщение является дубликатом. В противном случае мы просто вызываем агрегатный метод Extend,
+ а затем запускаем возможные события, сгенерированные методом Extend.
+Теперь перейдем к обработчикам, не связанным с сообщениями. Они находятся в корневой папке
+CommandHandlers.
+Начнем с HouseKeepingCommandHandler, который удаляет старые просроченные запросы и маршруты:
+
+```csharp
+internal class HouseKeepingCommandHandler(
+ IRouteRequestRepository requestRepo,
+ IRouteOfferRepository offerRepo
+ ) : ICommandHandler<HouseKeepingCommand>
+{
+ public async Task HandleAsync(HouseKeepingCommand command)
+ {
+ var deleteTrigger = DateTime.Now.AddDays( -command.DeleteDelay );
+ await offerRepo.DeleteBefore(deleteTrigger);
+ await requestRepo.DeleteBefore(deleteTrigger);
+ }
+}
+```
+
+Это очень просто, так как он просто вычитает задержку или удаление всех просроченных сущностей из
+текущего времени, а затем вызывает методы репозитория для удаления маршрутов и запросов. Ему не
+нужно сохранять изменения, так как каждый из этих методов уже взаимодействует с базой данных.
+OutputSendingCommandHandler, который обрабатывает очередь вывода, немного сложнее:
+
+```csharp
+internal class OutputSendingCommandHandler(
+ IOutputQueueRepository repo,
+ IUnitOfWork uow
+): ICommandHandler<
+ OutputSendingCommand<RouteExtensionProposalsMessage>>
+{
+ public async Task HandleAsync(OutputSendingCommand<
+ RouteExtensionProposalsMessage> command)
+ {
+ var aggregates =await repo.Take
+ (command.BatchCount, command.RequeueDelay);
+ if(aggregates.Count==0)
+ {
+ command.OutPutEmpty = true;
+ return;
+ }
+ var allTasks = aggregates.Select(
+ m => (m, command.Sender(m.GetMessage<
+ RouteExtensionProposalsMessage>()!)))
+ .ToDictionary(m => m.Item1!, m => m.Item2 );
+ try
+ {
+ await Task.WhenAll(allTasks.Values.ToArray());
+ }
+ catch
+ {
+ }
+ repo.Confirm(aggregates
+ .Where(m =>!allTasks[m].IsFaulted && !allTasks[m].IsFaulted)
+ .Select(m => m.Id).ToArray());
+ await uow.SaveEntitiesAsync();
+ }
+```
+
+Он пытается взять на себя управление. BatchCount элементов из очереди вывода. Если элемент не найден, он сообщает
+команде, что очередь пуста, которая, в свою очередь, сообщает обслуживающей службе, обрабатывающей очередь,
+что она может немного подождать.
+
+
+Затем он десериализует все сообщения и передает их делегату Sender. Однако вместо того, чтобы
+ожидать выполнения каждой задачи, возвращаемой этим методом, он собирает их все, помещает в массив и
+ожидает выполнения всего массива с помощью Task.WhenAll. Таким образом, все сообщения отправляются одновременно, что
+повышает производительность. В случае исключений он просто ничего не делает, потому что неотправленные сообщения
+обнаруживаются в инструкции LINQ внутри repo.Confirm, а связанные с ними элементы очереди
+исключаются из массива всех элементов для подтверждения, поэтому они будут повторно отправлены позже.
+Мы закончили с обработчиками команд. Перейдем к обработчикам событий.
+
+## Кодирование всех обработчиков событий
+Обычно обработчики событий не создают транзакций и не пытаются сохранять изменения в
+базе данных, поскольку они вызываются обработчиками команд, которые выполняют эту задачу за них; поэтому их
+код, как правило, немного проще. У нас есть четыре обработчика событий, которые все размещены в корневой
+папке EventHandlers.
+Начнем с обработчика AttachedRequestEvent:
+
+```csharp
+internal class AttachedRequestEventHandler(
+ IRouteRequestRepository repo
+ ) : IEventHandler<AttachedRequestEvent>
+{
+ public async Task HandleAsync(AttachedRequestEvent ev)
+ {
+ var requests = await repo.Get(ev.AddedRequests.ToArray());
+ foreach (var request in requests) request.AttachToRoute(
+ ev.RouteOffer);
+ }
+}
+```
+
+Этот обработчик отвечает за присоединение запросов к маршруту. Его код прост: он просто извлекает все
+агрегаты по их ключам, а затем присоединяет их к маршруту, указанному в событии.
+Обработчик ReleasedRequestsEvent отвечает за освобождение всех запросов, присоединенных к
+прерванному маршруту. Его код тоже прост:
+
+```csharp
+internal class ReleasedRequestsEventHandler(
+ IRouteRequestRepository repo
+ ) : IEventHandler<ReleasedRequestsEvent>
+{
+ public async Task HandleAsync(ReleasedRequestsEvent ev)
+{
+ var requests=await repo.GetInRoute(ev.AbortedRoute);
+ foreach(var request in requests) request.DetachFromRoute();
+ }
+}
+```
+
+Он извлекает все запросы, прикрепленные к маршруту, и просто отсоединяет каждый из них.
+Наконец, у нас есть два обработчика событий, которые обнаруживают совпадения маршрута и запроса и добавляют их в
+очередь вывода микрослужбы. Первый запускается при добавлении нового запроса, а
+второй — при добавлении нового предложения. Поскольку они очень похожи, мы опишем
+только первый:
+
+```csharp
+internal class RequestMatchCandidateEventHandler(
+ IRouteOfferRepository offerRepo,
+ IOutputQueueRepository queueRepo,
+ IConfiguration configuration) :
+ IEventHandler<NewMatchCandidateEvent<RouteRequestAggregate>>
+{
+ private RouteRequestMessage PrepareMessage(RouteRequestAggregate m)
+ => new RouteRequestMessage
+ …
+ …
+ public async Task HandleAsync(
+NewMatchCandidateEvent<RouteRequestAggregate> ev)
+ {
+ double maxDistance = configuration
+ .GetValue<double>("Topology:MaxDistanceKm") * 1000d;
+ int maxResults = configuration
+ .GetValue<int>("Topology:MaxMatches");
+ var offers = await offerRepo.GetMatch(
+ ev.MatchCandidate.Source.Location,
+ ev.MatchCandidate.Destination.Location,
+ ev.MatchCandidate.When, maxDistance, maxResults);
+ var proposals = Enumerable.Repeat(ev.MatchCandidate, 1)
+ .Select(m => PrepareMessage(m)).ToList();
+ foreach (var offer in offers)
+ {
+var message = new RouteExtensionProposalsMessage
+ {
+ RouteId = offer.Id,
+ Proposals = proposals,
+ };
+ queueRepo.New<RouteExtensionProposalsMessage>(message, 1);
+ }
+ }
+}
+```
+
+Метод PrepareMessage просто заполняет RouteRequestMessage, используя данные, содержащиеся в соответствующем RouteRequest\regate. Мы не будем его описывать, так как он тривиален.
+Метод HandleAsync сначала извлекает параметры, необходимые для поиска, из данных конфигурации.
+ Затем он вызывает метод GetMatch репозитория, чтобы найти все совпадения. Наконец, для каждого найденного маршрута
+он создает выходной сообщение и добавляет его во внутреннюю очередь. Запрос преобразуется
+в список сингла, поскольку для выходного сообщения требуется список.
+Код нашего микросервиса готов! Мы протестируем его в следующей главе после подключения к
+источникам сообщений и приемникам сообщений. Там мы также реализуем конечные точки проверки работоспособности микросервиса
+и подключим их к оркестратору.
+
+# Резюме
+В этой главе подробно описано, как проектировать и кодировать микрослужбу на базе Docker. В частности,
+описано, как проектировать входные и выходные сообщения и конечные точки, а также как использовать
+брокер сообщений для реализации событийной коммуникации. Также описано, как обрабатывать
+неупорядоченные и дублирующиеся сообщения, одновременную генерацию выходных данных с несколькими репликами микрослужбы
+и транзакционные выходные данные с внутренней очередью базы данных.
+Затем описано, как организация рабочих сервисов основана на хостируемых сервисах и как
+в этом случае команды выполняются в соответствии со всеми входными сообщениями.
+Наконец, описано, как кодировать все уровни луковой архитектуры любого микросервиса.
+Все концепции были объяснены на практическом примере рабочего микросервиса планирования маршрутов из приложения к книге. Теперь вы должны понимать практическое использование
+брокер сообщений RabbitMQ и библиотеки NetTopologySuite для реализации пространственных
+вычислений и запросов.
+
+В следующей главе описываются оркестраторы с особым акцентом на Kubernetes. Там мы протестируем
+микросервис, запрограммированный в этой главе, подключив его к другим микросервисам и используя
+оркестратор для управления всеми микросервисами.
+
+# Вопросы
+1. Требуют ли микросервисы работников аутентификации и авторизации? А как насчет
+зашифрованных протоколов связи?
+Они не требуют аутентификации, поскольку их обработка не связана с конкретным
+пользователем приложения. Зашифрованная связь рекомендуется, но не всегда необходима, поскольку
+они работают в изолированной среде.
+2. Где рекомендуется размещать все входные и выходные сообщения микросервисов?
+В каких-то очередях.
+3. Как называется техника, позволяющая поддерживать правильный порядок обработки сообщений
+при использовании нескольких реплик микросервисов?
+Шардинг.
+4. Верно ли, что если сообщения об изменениях содержат все обновленные сущности, а удаления
+являются логическими, то порядок сообщений не имеет значения?
+Да, это верно.
+5. Какая библиотека обычно используется в .NET для обработки сбоев с политиками повторных попыток?
+Polly используется в .NET для обработки сбоев с политиками повторных попыток.
+6. Где создаются события домена? Где они находятся до запуска их обработчиков?
+В списке, содержащемся в агрегатах, которые их создали.
+7. Почему обработчики событий обычно не используют транзакции и IUnitOfWork.SaveEntitiesAsync?
+Потому что транзакции создаются и обрабатываются обработчиками команд, которые вызвали
+события.
+8. При отправке нескольких одновременных выходных сообщений, как мы можем узнать, какие из них
+удались, какие не удались, а какие были отменены?
+Через подтверждения.
+9. Что такое SRID?
+Пространственные идентификаторы. Они обозначают системы географических координат.
+10. Можно ли использовать метод Distance всех геометрических объектов NetTopologySuite в запросах LINQ
+к базе данных SQL Server?
+Да.
