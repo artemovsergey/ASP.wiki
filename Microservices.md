@@ -2788,9 +2788,788 @@ string SubscriptionId<T>()
 инъекцию зависимостей в Program.cs, вызвав метод расширения AddEasyNetQ и передав
 ему строку подключения RabbitMQ:
 
-`csharp
+```csharp
 builder.Services.AddEasyNetQ(
  builder.Configuration?.GetConnectionString(
 "RabbitMQConnection")??string.Empty)
  .UseAlwaysNackWithRequeueConsumerErrorStrategy();;
-`
+```
+
+Цепочка вызовов определяет, как обрабатывать ошибки в обработчиках полученных сообщений. Мы решили
+повторно помещать неисправные сообщения в очередь, чтобы их можно было повторно обработать. Если реплика микрослужбы неисправна и генерирует ошибку для всех сообщений, сообщение в конечном итоге будет обработано исправной репликой,
+а неисправная реплика в конечном итоге будет обнаружена благодаря количеству последовательных ошибок,
+которое мы будем отображать в конечной точке работоспособности. Неисправные реплики удаляются и воссоздаются всеми оркестраторами микросервисов.
+Стратегия повторной постановки в очередь обычно является лучшей стратегией обработки ошибок для корпоративных микросервисов.
+В любом случае, существуют и другие стратегии. Если стратегия не указана, неисправные сообщения, то есть
+сообщения, обработчики которых выбрасывают исключения, помещаются в специальную очередь ошибок, где они могут
+быть обработаны вручную с помощью административных инструментов (см. https://github.com/EasyNetQ/EasyNetQ/
+wiki/Re-Submitting-Error-Messages-With-EasyNetQ.Hosepipe).
+Доступ ко всем средствам связи EasyNetQ осуществляется через интерфейс IBus. Добавим его
+в главный конструктор нашего хостируемого сервиса:
+
+```csharp
+public class MainService(IConfiguration configuration, IBus bus,
+IServiceProvider services): BackgroundService
+```
+
+Интерфейс IBus обрабатывает все коммуникации с помощью трех свойств:
+- PubSub: содержит все методы для отправки и получения сообщений с использованием модели «издатель/подписчик».
+
+- SendReceive: содержит все методы для отправки и получения сообщений с использованием прямой
+коммуникации
+- Rpc: содержит все методы для выдачи асинхронных удаленных вызовов процедур и возврата их ответов
+
+Здесь мы опишем PubSub, но SendReceive полностью аналогичен. Единственное отличие заключается в том,
+что метод Send явно указывает имя очереди назначения, а Publish — нет.
+ Имя обмена Publish RabbitMQ неявно определяется через тип сообщения.
+Ниже приведены методы публикации:
+
+```csharp
+Task PublishAsync(T message, CancelationToken cancel = default)
+Task PublishAsync(T message, string topic,
+ CancelationToken cancel = default)
+Task PublishAsync(T message, Action<IPublishConfiguration > configuration,
+ CancelationToken cancel
+```
+
+Вторая перегрузка позволяет указать тему сообщения, а третья — различные
+параметры конфигурации, которые также могут включать тему сообщения.
+Ниже приведены методы подписки:
+
+```csharp
+SubscriptionResult Subscribe<T>(string subscriptionId,
+Func<T, Task> messageHandler, CancelationToken cancel = default)
+SubscriptionResult Subscribe<T>(string subscriptionId,
+Func<T, CancelationToken , Task> messageHandler,
+Action<IsubscriptionConfiguration> configuration,
+ CancelationToken can
+```
+
+Возвращаемое значение необходимо удалить, чтобы отписаться. Вторая перегрузка принимает
+CancelationToken в обработчике сообщений, а также принимает действие конфигурации. Конфигурация приемника содержит более полезные настройки, среди которых следующие:
+- conf => conf.WithTopic(«mytopic»).WithTopic(«anothertopic»): потребитель
+будет получать только сообщения, помеченные одной из выбранных тем.
+conf => conf.WithPrefetchCount(N): N — максимальное количество сообщений, извлеченных
+из очереди потребителем и ожидающих обработки. По умолчанию N равно 20.
+- Conf => conf.WithDurable(durable): если durable равно true, все сообщения в очереди потребителя
+записываются на диск RabbitMQ. По умолчанию true.
+Если сообщения должны обрабатываться в том же порядке, в котором они были вставлены в очередь, количество предварительной выборки
+должно быть установлено на 1, и мы также должны применить одну из стратегий, описанных в подразделе «Обеспечение
+правильного порядка обработки сообщений».
+Если мы используем Subscribe, все предварительно загруженные сообщения помещаются во внутреннюю очередь в памяти и обрабатываются
+в единственном потоке. Однако существует также полностью аналогичный SubscribeAsync, который создает
+несколько параллельных потоков. Кроме того, SubscribeAsync, как обычно, возвращает Task<SubscriptionResult>.
+Мы будем использовать SubscribeAsync, чтобы лучше использовать ядра процессора и параллелизм между операциями диска/
+базы данных и операциями процессора, но простой факт использования нескольких реплик микрослужбы
+уже использует параллелизм. Преимущество использования нескольких потоков заключается в том, что создание
+потока обходится дешевле, чем создание другой реплики, поэтому каждая реплика должна использовать несколько потоков для
+оптимизации производительности.
+
+> Когда обработчик сообщений успешно завершает задачу, в RabbitMQ автоматически отправляется подтверждение, которое удаляет сообщение из очереди.
+Напротив, если обработчик сообщений выдает необработанное исключение, применяется настроенная стратегия ошибок потребителя. В нашем случае мы повторно помещаем сообщение в очередь.
+
+Теперь мы наконец готовы написать основной метод ExecuteAsync. После наших методов настройки и
+подготовки это стало простым делом:
+
+```csharp
+protected override async Task ExecuteAsync(CancellationToken
+stoppingToken)
+{
+ var routeOfferSubscription = await bus.PubSub.
+ SubscribeAsync<RouteOfferMessage>(
+ SubscriptionId<RouteOfferMessage>(),SafeProcessMessage,
+ stoppingToken);
+ var routeClosedAbortedSubscription = await bus.PubSub.SubscribeAsync<
+ RouteClosedAbortedMessage>(
+ SubscriptionId<RouteClosedAbortedMessage>(), SafeProcessMessage,
+ stoppingToken)
+var routeExtendedSubscription =
+ await bus.PubSub.SubscribeAsync<RouteExtendedMessage>(
+ SubscriptionId<RouteExtendedMessage>(), SafeProcessMessage,
+ stoppingToken);
+ var routeRequestSubscription = await bus.PubSub.
+ SubscribeAsync<RouteRequestMessage>(
+ SubscriptionId<RouteRequestMessage>(), SafeProcessMessage,
+ stoppingToken);
+
+ stoppingToken.WaitHandle.WaitOne();
+ routeRequestSubscription.Dispose();
+ routeExtendedSubscription.Dispose();
+ routeClosedAbortedSubscription.Dispose();
+ routeOfferSubscription.Dispose();
+}
+```
+
+Мы просто подписываемся на все сообщения с помощью нашего уникального универсального обработчика сообщений, а затем ждем
+завершения работы реплики на дескрипторе ожидания stoppingToken.WaitHandle. Как только мы получаем
+уведомление о завершении работы реплики через WaitOne(), дескриптор ожидания разблокируется,
+и мы отписываемся от всех сообщений, вызывая методы Dispose всех SubscriptionResult.
+Прежде чем перейти к реализации двух оставшихся размещенных служб, для полноты картины
+мы также опишем средства RPC EasyNetQ.
+
+
+## Средства RPC EasyNetQ
+Запрос RPC можно отправить следующими способами:
+Task<TResponse> bus.Rpc.RequestAsync<TRequest, TResponse>(
+TRequest request, CancelationToken cancel = default)
+Task<TResponse> bus.Rpc.RequestAsync<TRequest, TResponse>(
+TRequest request, Action<IRequestConfiguration> configuration,
+CancelationToken cancel = default)
+После отправки запроса возвращаемая задача в конечном итоге предоставит ответ. Мы можем дождаться его с помощью await или указать обратный вызов, вызвав Task<T>.ContinueWith.
+
+
+Получатель может прослушивать запросы и предоставлять ответы с помощью следующего кода:
+Task<IDisposable> bus.Rpc.RequestAsync<TRequest, TResponse>(
+ Func<TRequest, Task< TResponse >> handler,
+ CancelationToken cancel = default);
+Task<IDisposable> bus.Rpc.RequestAsync<TRequest, TResponse>(
+ Func<TRequest, Task< TResponse >> handler,
+ Action<IResponderConfiguration> configuration,
+ CancelationToken cancel = default);
+Получатель может прекратить обработку запросов, удалив IDisposable, возвращаемый предыдущими методами.
+Теперь перейдем к остальным размещенным службам.
+
+## Другие необходимые хостинговые услуги
+Начнем с хостинговой услуги по ведению домашнего хозяйства. Назовем ее HouseKeepingService и поместим
+ее в папку HostedServices вместе с MainService:
+
+```csharp
+public class HouseKeepingService(IConfiguration configuration, IBus bus,
+ IServiceProvider services): BackgroundService
+{
+ protected override Task ExecuteAsync(CancellationToken stoppingToken)
+ {
+ throw new NotImplementedException();
+ }
+}
+```
+
+Прежде чем продолжить, давайте добавим новую размещенную службу в контейнер введения зависимостей, чтобы она
+немедленно выполнялась при запуске программы. Для этого нам нужно просто добавить следующую инструкцию в файл
+Program.cs:
+builder.Services.AddHostedService<HouseKeepingService>();
+Нам нужна команда HouseKeepingCommand, в конструкторе которой указывается количество дней, которое необходимо подождать после
+истечения срока действия маршрута или запроса, прежде чем удалять его. Как обычно, давайте определим ее в папке Commands в Ro
+utesPlanningApplicationServices:
+public record HouseKeepingCommand(int DeleteDelay): ICommand;
+
+Нам также необходимо определить переменные среды Timing__HousekeepingIntervalHours и Timing__
+HousekeepingDelayDays в файле launchSettings.json:
+«Topology__MaxDistanceKm»: «50»,
+//новые переменные среды
+«Timing__HousekeepingIntervalHours»: «4»,
+„Timing__HousekeepingDelayDays“: «10»
+Метод ExecuteAsync должен выполнять цикл до тех пор, пока приложение не подаст сигнал о завершении.
+Внутри этого цикла он выполняет обработчик, а затем переходит в режим ожидания на время, указанное в Timing__
+HousekeepingIntervalHours, или до тех пор, пока реплика не завершит работу:
+
+```csharp
+protected override async Task ExecuteAsync(CancellationToken
+stoppingToken)
+{
+ //update interval in milliseconds
+ int updateInterval = configuration.GetValue<int>(
+ "Timing:HousekeepingIntervalHours")*3600000;
+ int deleteDelayDays = configuration.GetValue<int>(
+ "Timing:HousekeepingDelayDays");
+ while (!stoppingToken.IsCancellationRequested)
+ {
+ try
+ {
+ using (var scope = services.CreateScope())
+ {
+ var handler = scope.ServiceProvider
+ .GetRequiredService<
+ ICommandHandler<HouseKeepingCommand>>();
+ await handler.HandleAsync(new HouseKeepingCommand(
+ deleteDelayDays));
+ }
+ }
+ catch {
+ // actual production application should log the error
+ }
+ await Task.Delay(updateInterval, stoppingToken);
+ }
+}
+```
+
+В случае ошибок мы просто ничего не делаем и повторяем операцию в следующей итерации. Инструкция Task.
+Delay в конце итерации оставляет поток в режиме ожидания до тех пор, пока не истечет настроенный
+интервал или stoppingToken не сигнализирует о завершении работы реплики.
+Перейдем к последней размещенной службе. Повторим те же шаги, чтобы создать ее, и назовем ее
+OutputSendingService:
+
+```csharp
+public class OutputSendingService(IConfiguration configuration, IBus bus,
+ IServiceProvider services) : BackgroundService
+{
+ protected override Task ExecuteAsync(CancellationToken stoppingToken)
+ {
+ throw new NotImplementedException();
+ }
+}
+```
+
+Как обычно, добавим новый хостируемый сервис в контейнер инъекции зависимостей:
+builder.Services.AddHostedService<OutputSendingService>();
+На этот раз нам нужна команда, которая принимает Func<RouteExtensionProposalsMessage,Task> в качестве
+входных данных. Это входное действие оборачивает код для отправки RouteExtensionProposalsMessage в RabbitMQ, поскольку команды могут содержать код, который зависит от конкретного драйвера, который в нашем случае
+является клиентом RabbitMQ. Ему также нужен параметр batchCount, который указывает, сколько выходных
+сообщений одновременно извлекается из выходной очереди, и параметр requeueDelay,
+который указывает общее время ожидания, по истечении которого сообщение повторно помещается в очередь, если оно не было успешно
+получено брокер сообщениями.
+Мы можем определить общую команду, которая принимает только Func<T,Task>, чтобы мы могли повторно использовать ее с другими
+выходными сообщениями; назовем ее OutputSendingCommand:
+
+```csharp
+public class OutputSendingCommand<T>(Func<T, Task> sender,
+int batchCount, TimeSpan requeueDelay): ICommand
+{
+ public Func<T, Task> Sender => sender;
+ public int BatchCount => batchCount;
+ public TimeSpan RequeueDelay => requeueDelay;
+ public bool OutPutEmpty { get; set; } = false;
+}
+```
+Команда содержит флаг, с помощью которого ее обработчик будет сигнализировать, была ли найдена пустая очередь вывода.
+Мы будем использовать этот флаг, чтобы перевести поток обслуживаемой службы в режим ожидания на определенный интервал, чтобы избежать
+растраты ресурсов.
+Опять же, нам нужна переменная среды Timing__OutputEmptyDelayMS, чтобы настроить время
+ожидания, когда очередь вывода пуста. Добавим ее в launchSettings.json:
+«Timing__OutputEmptyDelayMS»: «500»
+Нам также нужны значения batchCount и requeueDelay, которые нужно передать команде:
+«Timing__OutputBatchCount»: «10»,
+„Timing__OutputRequeueDelayMin“: «5»
+Предположим, у нас есть SafeInvokeCommand, который нам нужно реализовать и который также возвращает, пуста ли
+очередь вывода:
+protected Task<bool> SafeInvokeCommand()
+{
+ throw new NotImplementedException();
+}
+Затем метод ExetuteAsync можно реализовать следующим образом:
+
+```csharp
+readonly int updateBatchCount =
+ configuration.GetValue<int>("Timing:OutputBatchCount");
+readonly TimeSpan requeueDelay = TimeSpan.FromMinutes(
+ configuration.GetValue<int>("Timing:OutputRequeueDelayMin"));
+protected override async Task ExecuteAsync(CancellationToken
+stoppingToken)
+{
+ //update interval in milliseconds
+ int updateInterval =
+ configuration.GetValue<int>("Timing:HousekeepingIntervalHours") ;
+ bool queueEmpty = false;
+ while (!stoppingToken.IsCancellationRequested)
+ {
+ while (!queueEmpty && !stoppingToken.IsCancellationRequested)
+ {
+ queueEmpty=await SafeInvokeCommand();
+ }
+await Task.Delay(updateInterval, stoppingToken);
+ queueEmpty = false;
+ }
+}
+```
+
+Наиболее внешний цикл, который завершается только тогда, когда реплика собирается быть прекращена, и внутренний цикл,
+который считывает внутреннюю очередь вывода и отправляет сообщения брокеру сообщений, пока очередь вывода
+не опустеет. Когда очередь вывода опустеет, служба переходит в режим ожидания новых сообщений,
+вставляемых во внутреннюю очередь вывода.
+Перед реализацией SafeInvokeCommand мы должны запрограммировать оболочку Func<T,Task>, чтобы передать ее
+команде:
+
+```csharp
+protected Task SendMessage(RouteExtensionProposalsMessage message)
+{
+ return bus.PubSub.PublishAsync<
+ RouteExtensionProposalsMessage>(message);
+}
+```
+
+Теперь реализация аналогична вызову команды MainService:
+
+```csharp
+protected async Task<bool> InvokeCommand()
+{
+ using (var scope = services.CreateScope())
+ {
+ var handler = scope.ServiceProvider.GetRequiredService<
+ ICommandHandler<OutputSendingCommand<
+ RouteExtensionProposalsMessage>>>();
+ var command = new OutputSendingCommand<
+ RouteExtensionProposalsMessage>(
+ SendMessage,updateBatchCount, requeueDelay);
+ await handler.HandleAsync(command);
+ return command.OutPutEmpty;
+ }
+}
+protected async Task<bool> SafeInvokeCommand()
+{
+ try
+ {
+ return await InvokeCommand();
+}
+ catch
+ {
+ return true;
+ };
+}
+```
+
+В случае исключений мы просто возвращаем true, чтобы приостановить работу потока на некоторое время. В следующем
+разделе мы будем использовать библиотеку Polly для определения стратегий повторных попыток.
+## Обеспечение отказоустойчивого выполнения задач с помощью Polly
+Отправка сообщений всегда должна быть защищена как минимум экспоненциальными повторными попытками и стратегиями прерывания цепи,
+ которые мы проанализировали в подразделе «Устойчивое выполнение задач» главы 2 «Разгадка
+мистерии микросервисных приложений». В этом разделе мы сначала опишем библиотеку Polly, которая стала
+своего рода стандартом для обработки устойчивого выполнения задач, а затем применим ее к методу SendMessage
+OutputSendingService.
+### Библиотека Polly
+Устойчивую коммуникацию и, в целом, устойчивое выполнение задач можно легко реализовать с
+помощью библиотеки .NET под названием Polly, проект которой является членом .NET Foundation. Polly
+доступна через пакет Polly NuGet.
+В Polly вы определяете политики, а затем выполняете задачи в контексте этих политик, как показано ниже:
+
+```csharp
+var myPolicy = Policy
+ .Handle<HttpRequestException>()
+ .Or<OperationCanceledException>()
+ .RetryAsync(3);
+....
+....
+await myPolicy.ExecuteAsync(()=>{
+//your code here
+});
+```
+
+В первой части каждой политики указываются исключения, которые необходимо обрабатывать. Затем вы указываете, что
+делать, когда одно из этих исключений будет зарегистрировано. В приведенном выше коде метод Execute
+повторяется до трех раз, если сообщается об ошибке либо исключением HttpRequestException, либо
+исключением OperationCanceledException.
+Ниже приведена реализация политики экспоненциального повторения попыток:
+
+```csharp
+var retryPolicy= Policy
+...
+//Exceptions to handle here
+.WaitAndRetryAsync(6,retryAttempt => TimeSpan.FromSeconds(Math.Pow(2,
+retryAttempt)));
+
+```
+Первый аргумент WaitAndRetryAsync указывает, что в случае сбоя выполняется максимум шесть попыток.
+Функция lambda, передаваемая в качестве второго аргумента, определяет, сколько времени
+следует подождать перед следующей попыткой. В данном конкретном примере это время растет экспоненциально с
+числом попыток в степени 2 (две секунды для первой попытки, четыре секунды для второй
+попытки и так далее). Ниже приведена простая политика автоматического отключения:
+
+```csharp
+var breakerPolicy =Policy
+.Handle<SomeExceptionType>()
+.CircuitBreakerAsync (6, TimeSpan.FromMinutes(1));
+```
+
+После шести неудачных попыток задача не может выполняться в течение одной минуты, поскольку возвращается исключение.
+Ниже приведена реализация политики изоляции переборки:
+
+```csharp
+Policy
+.BulkheadAsync(10, 15)
+```
+В методе Execute допускается максимум 10 параллельных выполнений. Дополнительные задачи вставляются
+в очередь выполнения. Она имеет ограничение в 15 задач. Если предел очереди превышен, генерируется исключение
+. Для правильной работы политики Bulkhead Isolation и, в целом, для правильной работы любой стратегии
+выполнение задач должно запускаться через один и тот же экземпляр политики; в противном случае
+Polly не сможет подсчитать, сколько выполнений конкретной задачи находится в активном состоянии.
+Политики можно комбинировать с методом Wrap:
+
+```csharp
+var combinedPolicy = Policy
+.WrapAsync(retryPolicy, breakerPolicy);
+```
+
+Polly предлагает еще несколько опций, таких как общие методы для задач, которые возвращают определенный тип,
+политики таймаута, кэширование результатов задач, возможность определять пользовательские политики и т. д. Также
+можно настроить Polly как часть определения HttpClient в разделе введения зависимостей любого приложения ASP. NET Core и .NET. Таким образом, можно довольно быстро определить отказоустойчивые
+HTTP-клиенты. Наконец, в версии 8 также был введен новый API, основанный на создании конвейеров стратегий.
+Официальная документация Polly находится в репозитории GitHub по адресу: https://github.com/
+App-vNext/Polly.
+В следующем подразделе мы установим и будем использовать Polly для отказоустойчивой передачи выходных сообщений микрослужб
+в брокер сообщений.
+
+### Добавление Polly в наш проект
+Использование Polly в нашем проекте очень просто. Прежде всего, необходимо добавить ссылку на последнюю
+версию пакета Polly NuGet в проект RoutesPlanning. Затем необходимо изменить метод
+SendMessage класса OutputSendingService следующим образом:
+
+```csharp
+protected Task SendMessage(RouteExtensionProposalsMessage message)
+{
+ var retryPolicy = Policy
+ .Handle<Exception>()
+ .WaitAndRetryAsync(4,
+ retryAttempt => TimeSpan.FromSeconds(Math.Pow(1,
+ retryAttempt)));
+ var circuitBreakerPolicy = Policy
+ .Handle<Exception>()
+ .CircuitBreakerAsync(4, circuitBreakDelay);
+ var combinedPolicy = Policy
+ .WrapAsync(retryPolicy, circuitBreakerPolicy);
+ return combinedPolicy.ExecuteAsync(
+ async () => await bus.PubSub.PublishAsync<
+RouteExtensionProposalsMessage>(message));
+
+}
+```
+
+Сначала мы определяем политику экспоненциального повторного попытки, затем политику автоматического отключения, а затем объединяем их
+и выполняем отправку сообщения внутри combinedPolicy.ExecuteAsync.
+
+Все параметры стратегий можно было бы задать с помощью переменных среды, но для упрощения мы
+оставили постоянными все значения, кроме circuitBreakDelay, то есть времени, в течение которого должен действовать прерыватель цепи.
+Фактически, это единственный критический параметр, который может потребовать настройки.
+circuitBreakDelay можно настроить в переменной среды в launchSettings.json следующим образом
+:
+«Timing:OutputCircuitBreakMin»: «4»
+Затем его можно определить как поле OutputSendingService со следующим содержанием:
+readonly TimeSpan circuitBreakDelay = TimeSpan.FromMinutes(
+ configuration.GetValue<int>(«Timing:OutputCircuitBreakMin»));
+
+
+# От абстракции к деталям реализации
+
+В предыдущих разделах мы определили общую организацию микросервиса планирования маршрутов.
+В этом заключительном разделе мы заполним все детали, сначала определив доменный уровень и драйвер базы данных, а затем определив все команды.
+
+
+## Уровень домена
+
+Мы будем определять каждый агрегат в отдельной папке, которая будет содержать агрегат, интерфейс, определяющий состояние агрегата, и интерфейс репозитория, связанный с агрегатом.
+
+Однако перед тем, как приступить к определению всех агрегатов, нам необходимо добавить известную библиотеку для обработки как геометрических, так и ГИС-вычислений: `NetTopologySuite`. Она доступна как для Java, так и для .NET, и все ее типы соответствуют стандарту, признанному всеми основными базами данных.
+
+Версия .NET доступна через пакет NetTopologySuite NuGet. Поэтому давайте добавим этот пакет в проект RoutesPlanningDomainLayer. Значение координат объектов ГИС определяется в документах, классифицированных с помощью целых чисел, называемых пространственными идентификаторами (SRID). Каждый
+документ определяет значение координат x и y, способ вычисления расстояния между двумя точками и часть поверхности Земли, к которой он относится. Каждый объект ГИС должен указывать SRID, используемый его координатами, и только объекты с одинаковым SRID могут использоваться в одном вычислении.
+Мы будем использовать SRID 4326, который применяется ко всей поверхности Земли. X — это долгота в градусах,
+а Y — широта в градусах; расстояние вычисляется в метрах путем аппроксимации поверхности Земли эллипсоидом. Более точные результаты можно получить с помощью SRID, которые применяются к меньшим участкам поверхности Земли, но SRID 4326 поддерживается всеми основными базами данных.
+
+Давайте определим наш общий SRID по умолчанию в статическом классе, определенном в корневом каталоге проекта
+RoutesPlanningDomainLayer:
+
+```csharp
+namespace RoutesPlanningDomainLayer
+{
+ public static class GeometryConstants
+ {
+ public static int DefaultSRID => 4326;
+ }
+}
+```
+
+Как и в случае с сообщениями, нам нужны промежуточные типы. Давайте определим их в папке
+RoutesPlanningDomainLayer -> Models -> BasicTypes:
+- Статус маршрута:
+public enum RouteStatus { Open=0, Closed=1, Aborted=2 };
+- Временной интервал:
+public record TimeInterval
+{
+ public DateTime Start { get; init; }
+ public DateTime End { get; init; }
+}
+- Информация о городе:
+public record TownBasicInfo
+{
+ public Guid Id { get; init; }
+ public string Name { get; init; } = null!;
+ public Point Location { get; init; } = null!;
+}
+- Информация о пользователе:
+public record UserBasicInfo()
+{
+ public Guid Id { get; init; }
+ public string DisplayName { get; init; } = null!;
+}
+
+Point — это тип NetTopologySuite, который определяет точку на поверхности Земли. Обратите внимание, что
+все вышеперечисленные типы являются тем, что мы назвали объектами-значениями в подразделе «Уровень домена»
+главы 3 «Настройка и теория: Docker и луковичная архитектура». Поэтому, как предлагалось там, мы
+определили их как типы записей .NET.
+Теперь мы можем приступить к определению наших агрегатов. Для каждого из них мы сначала определим его интерфейс состояния,
+затем агрегат и, наконец, связанный интерфейс репозитория. Обычно определение всех
+этих типов данных является итеративным, то есть мы начинаем с первого черновика, а затем, когда понимаем, что нам нужно
+еще одно свойство или метод, добавляем его.
+
+## Агрегат запросов маршрута
+Давайте создадим папку Models -> Request для всех типов, связанных с запросом пользователя. Статус запроса пользователя
+можно представить следующим образом:
+
+```csharp
+public interface IRouteRequestState
+{
+ Guid Id { get; }
+ TownBasicInfo Source { get; }
+ TownBasicInfo Destination { get; }
+ DateTime WhenStart { get; }
+ DateTime WhenEnd { get; }
+ UserBasicInfo User { get; }
+ Guid? RouteId { get; set; }
+ public long TimeStamp { get; set; }
+}
+```
+
+Все свойства, которые не могут быть изменены агрегатами, были определены как свойства только для чтения.
+Id однозначно идентифицирует каждый запрос в приложении в целом. Source и Destination — это, соответственно, желаемые города отправления и прибытия, а WhenStart и WhenEnd определяют
+приемлемые дни для поездки. Затем у нас есть информация о пользователе, который отправил запрос, и
+текущая метка времени, связанная с запросом. Наконец, RouteId — это уникальный идентификатор
+маршрута, к которому был добавлен запрос, если таковой имеется. Если запрос все еще открыт, это свойство имеет значение null.
+
+Агрегат можно определить следующим образом:
+
+```csharp
+public class RouteRequestAggregate(IRouteRequestState state):
+ Entity<Guid>
+{
+ public override Guid Id => state.Id;
+public TownBasicInfo Source => state.Source;
+ public TownBasicInfo Destination => state.Destination;
+ TimeInterval _When = null!;
+ public TimeInterval When => _When ??
+ (_When=new TimeInterval {Start = state.WhenStart, End = state.
+ WhenEnd });
+ public UserBasicInfo User => state.User;
+ public bool Open => state.RouteId == null;
+ public long TimeStamp => state.TimeStamp;
+ public void DetachFromRoute() => state.RouteId = null;
+ public void AttachToRoute(Guid routeId) => state.RouteId = routeId;
+}
+```
+
+Стоит отметить, что после создания запроса можно изменить только его state.RouteId.
+Это связано с тем, что после отправки каждый запрос не может быть изменен, а только сопоставлен с
+существующими маршрутами.
+Интерфейс репозитория выглядит следующим образом:
+
+```csharp
+public interface IRouteRequestRepository : IRepository
+{
+ RouteRequestAggregate New(
+ Guid id,
+ TownBasicInfo source,
+ TownBasicInfo destination,
+ TimeInterval when,
+ UserBasicInfo user
+ );
+ Task<RouteRequestAggregate?> Get(Guid id);
+ Task<IList<RouteRequestAggregate>> Get(Guid[] ids);
+ Task<IList<RouteRequestAggregate>> GetInRoute(Guid routeId);
+ Task<IList<RouteRequestAggregate>> GetMatch(IEnumerable<Coordinate>
+ geometry,
+ DateTime when, double distance, int maxResults);
+ Task DeleteBefore(DateTime milestone);
+}
+```
+
+Метод New создает новый экземпляр агрегата и его состояние, привязанное к базе данных. Затем
+у нас есть методы для получения одного или нескольких существующих агрегатов по их идентификатору, а также всех агрегатов,
+которые обслуживаются одним и тем же маршрутом.
+Метод GetMatch возвращает все агрегаты, которые наилучшим образом соответствуют маршруту. Маршрут
+указывается координатами городов, через которые он проходит (геометрия), и датой (When).
+Coordinate — это тип NetTopologySuite, который содержит только координаты X и Y местоположения
+без его SRID (SRID по умолчанию, определенный ранее, является неявным). distance указывает максимальное
+расстояние между запросом и маршрутом, при котором может произойти совпадение. Все результаты упорядочены в соответствии
+с их расстоянием от маршрута, и возвращается максимум maxResults запросов.
+Метод DeleteBefore используется для выполнения некоторых административных задач, удаляя старые, просроченные запросы.
+
+## Агрегат предложений маршрутов
+Создадим папку Models -> Route для всех типов, связанных с предложением маршрута пользователя. Статус
+запроса пользователя можно представить следующим образом:
+
+```csharp
+public interface IRouteOfferState
+{
+ Guid Id { get; }
+ LineString Path { get; set; }
+ DateTime When { get; }
+ UserBasicInfo User { get; }
+ RouteStatus Status { get; set; }
+ public long TimeStamp { get; set; }
+}
+```
+
+LineString — это тип NetTopologySuite, который представляет собой путь, состоящий из последовательных сегментов
+на поверхности Земли. По сути, это последовательность координат с прикрепленным SRID. Статус — это
+статус маршрута (открыт для других участников, закрыт или прерван).
+Агрегат можно определить следующим образом:
+
+```csharp
+public class RouteOfferAggregate
+ (IRouteOfferState state): Entity<Guid>
+{
+ public override Guid Id => state.Id;
+ IReadOnlyList<Coordinate>? _Path=null;
+ public IReadOnlyList<Coordinate> Path => _Path != null ? _Path : (
+ _Path = state.Path.Coordinates.ToIm
+public DateTime When => state.When;
+ public UserBasicInfo User => state.User;
+ public RouteStatus Status => state.Status;
+ public long TimeStamp => state.TimeStamp;
+ …
+ …
+}
+```
+
+Здесь вместо методов, которые мы вскоре проанализируем, добавлены точки. Путь LineString,
+содержащийся в агрегированном состоянии, представлен в виде неизменяемого списка его координат, так что его нельзя
+изменять напрямую, а его SRID нельзя изменить.
+Он содержит метод Extend, который вызывается при получении сообщения, требующего расширения маршрута.
+Данные, содержащиеся в сообщении, передаются в качестве его параметров:
+
+```csharp
+public void Extend(long timestamp,
+IEnumerable<Guid> addedRequests,
+Coordinate[] newRoute, bool closed)
+{
+ if (timestamp > TimeStamp)
+ {
+ state.Path = new LineString(newRoute)
+ { SRID = GeometryConstants.DefaultSRID };
+ _Path = null;
+ state.TimeStamp = timestamp;
+ }
+ if(state.Status != RouteStatus.Aborted)
+ AddDomainEvent(new AttachedRequestEvent {
+ AddedRequests = addedRequests,
+ RouteOffer = Id
+ });
+ Close();
+}
+```
+
+Путь обновляется только в том случае, если он более свежий, чем путь, хранящийся в агрегате, в то время как запросы, содержащиеся в сообщении расширения, всегда прикрепляются к предложению маршрута, поскольку каждое
+сообщение содержит не все совпадающие запросы, а только вновь добавленные, поэтому они также должны быть
+добавлены, если мы получили старое сообщение. Единственный случай, когда запросы не должны быть добавлены, — это когда
+маршрут уже был прерван, поскольку прерванные маршруты освобождают все прикрепленные к ним запросы.
+
+Задача присоединения запросов к агрегату оставлена обработчику событий для большей модульности.
+Таким образом, метод Extend добавляет событие AttachedRequestEvent в список событий агрегата.
+Определение события должно быть помещено в папку Events и определяется следующим образом:
+
+```csharp
+public class AttachedRequestEvent : IEventNotification
+{
+ public IEnumerable<Guid> AddedRequests { get; set; } = new
+List<Guid>();
+ public Guid RouteOffer { get; set; }
+}
+```
+Наконец, если сообщение расширения объявляет маршрут закрытым, метод Extend закрывает его, вызывая
+метод Close(), который определяется следующим образом:
+
+```chsarp
+public void Close()
+{
+ state.Status = RouteStatus.Closed;
+}
+```
+
+Существует также метод Abort, который объявляет маршрут прерванным:
+
+```csharp
+public void Abort()
+{
+ state.Status = RouteStatus.Aborted;
+ AddDomainEvent(new ReleasedRequestsEvent
+ {
+ AbortedRoute = Id
+ });
+}
+```
+
+Он устанавливает совокупный статус на «прерванный», а затем передает задачу освобождения всех связанных запросов
+обработчику событий для большей модульности с помощью события ReleasedRequestsEvent:
+
+```csharp
+public class ReleasedRequestsEvent:IEventNotification
+{
+ public Guid AbortedRoute { get; set; }
+}
+```
+
+Перейдем к интерфейсу репозитория:
+
+```csharp
+public interface IRouteOfferRepository : IRepository
+{
+ RouteOfferAggregate New(Guid id, Coordinate[] path, UserBasicInfo
+ user, DateTime When);
+ Task<RouteOfferAggregate?> Get(Guid id);
+ Task<IList<RouteOfferAggregate>> GetMatch(
+ Point source, Point destination, TimeInterval when,
+ double distance, int maxResults);
+ Task DeleteBefore(DateTime milestone);
+}
+```
+
+Новый метод создает новый агрегат, затем у нас есть метод для получения агрегата по его
+уникальному идентификатору. Методы GetMatch и DeleteBefore полностью аналогичны методам
+запросов, но в данном случае GetMatch возвращает все предложения маршрутов, соответствующие данному запросу.
+
+## Агрегат элемента выходной очереди
+
+Этот агрегат представляет собой общий элемент выходной очереди. Файлы будут помещены в папку Models ->
+OutputQueue. Состояние агрегата можно определить следующим образом:
+
+```csharp
+public interface IQueueItemState
+{
+ Guid Id { get; }
+ int MessageCode { get; }
+ public string MessageContent { get; }
+}
+```
+
+Каждый элемент очереди имеет уникальный идентификатор и код сообщения, который указывает, какой тип сообщения хранится
+в элементе. Содержимое сообщения представляет собой JSON-представление выходных сообщений.
+Агрегат является тривиальным:
+
+```csharp
+public class QueueItem(IQueueItemState state): Entity<Guid>
+{
+ public override Guid Id => state.Id;
+ public int MessageCode => state.MessageCode;
+ public T? GetMessage<T>()
+ {
+ if (string.IsNullOrWhiteSpace(state.MessageContent))
+ return default
+return JsonSerializer.Deserialize<T>(state.MessageContent);
+ }
+}
+```
+
+Метод GetMessage десериализует сообщение, содержащееся в элементе.
+Наконец, интерфейс репозитория выглядит следующим образом:
+
+```csharp
+public interface IOutputQueueRepository: IRepository
+{
+ Task<IList<QueueItem>> Take(int N, TimeSpan requeueAfter);
+ void Confirm(Guid[] ids);
+ QueueItem New<T>(T item, int messageCode);
+}
+```
+
+Каждый элемент очереди имеет привязанное к нему время, и элемент может быть извлечен из очереди только после
+истечения этого времени. Кроме того, элементы очереди извлекаются в порядке возрастания времени.
+Метод Take извлекает первые N элементов из очереди, а затем немедленно возвращает их в очередь,
+заменив их время временем извлечения плюс requeueAfter TimeSpan. Таким образом,
+если сообщения успешно отправлены до requeueAfter, они удаляются из очереди; в противном случае они снова становятся доступными для извлечения из очереди, и их передача повторяется.
+Метод Confirm удаляет все успешно отправленные сообщения, а метод New добавляет новый
+элемент в очередь вывода.
+Теперь мы можем перейти к реализации всех агрегированных состояний с помощью сущностей Entity Framework и к реализации всех репозиториев.
+
+## Драйвер базы данных
+Прежде чем приступить к реализации драйвера RoutesPlanningDBDriver, необходимо
+добавить ссылку на пакет NuGet Microsoft.EntityFrameworkCore.SqlServer.NetTopologySuite,
+который добавляет поддержку всех типов NetTopolgySuite в Entity Framework Core. Затем необходимо
+объявить использование NetTopolgySuite в файле Extensions -> DBExtensions.cs:
+
