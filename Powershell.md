@@ -1,7 +1,6 @@
 - для 7 версии
 
-notepad $Profile
-New-Item -ItemType File -Path $PROFILE -Force
+`notepad $Profile New-Item -ItemType File -Path $PROFILE -Force`
 
 Замечание: если нет прав администратора
 
