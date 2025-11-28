@@ -1,3 +1,4 @@
+```csharp
 public static class AuthServices
 {
     public static IServiceCollection AddAuthServices(
@@ -34,3 +35,4 @@ public static class AuthServices
         return services;
     }
 }
+```
