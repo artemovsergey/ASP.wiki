@@ -164,9 +164,11 @@ public class GameMapping : IEntityTypeConfiguration<Game>
 if (app.Environment.IsProduction())
 {
     using var scope = app.Services.CreateScope();
-    var dbContext = scope.ServiceProvider.GetRequiredService<TicTacToeContext>();
+    var dbContext = scope.ServiceProvider.GetRequiredService<ModuleBankAppContext>();
     dbContext.Database.EnsureDeleted();
     dbContext.Database.Migrate();
+    var sql = File.ReadAllText("Infrastructure/Data/Procedures/accrue_interest.sql");
+    await dbContext.Database.ExecuteSqlRawAsync(sql);
 }
 ```
 
@@ -264,13 +266,6 @@ if (app.Environment.IsProduction())
              e => e.Value,
              e => new Email(e, true));
  }
-```
-
-# Migration
-
-```
-Add-Migraion Init -Project "RusRoads.Application" -StartupProject "RusRoads.Application"
-Update-database -Project "RusRoads.Application" -StartupProject "RusRoads.Application"
 ```
 
 # Тестовые данные
