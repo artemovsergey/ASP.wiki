@@ -153,3 +153,11 @@ public static class HangfireMiddleware
 }
 ```
 
+# HangFireAuthorizationFilter
+
+```csharp
+public class HangfireAuthorizationFilter : IDashboardAuthorizationFilter
+{
+    public bool Authorize(DashboardContext context) => true;
+}
+```
