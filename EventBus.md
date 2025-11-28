@@ -438,3 +438,38 @@ public sealed record EventEnvelope<TPayload>(
 }
 ```
 
+# InboxMessage
+
+```csharp
+public sealed class InboxMessage
+{
+    public Guid Id { get; set; } // EventId
+    public string? Type { get; set; } = string.Empty;
+    public string Payload { get; set; } = null!;
+    public DateTimeOffset ReceivedAtUtc { get; set; } = DateTimeOffset.UtcNow;
+    public bool Processed { get; set; } = false;
+}
+```
+
+ 
+# OutboxMessage and OutboxStatus
+
+```csharp
+public sealed class OutboxMessage
+{
+    public Guid Id { get; init; }
+    public string Type { get; init; } = string.Empty;
+    public string Payload { get; init; } = string.Empty; // JSON строка
+    public OutboxStatus Status { get; set; } = OutboxStatus.Pending;
+}
+
+public enum OutboxStatus : short
+{
+    Pending = 0,
+    InProgress = 1,
+    Published = 2,
+    Failed = 3,
+}
+```
+
+
