@@ -472,4 +472,12 @@ public enum OutboxStatus : short
 }
 ```
 
+# IEventBusService
 
+```csharp
+public interface IEventBusService
+{
+    Task PublishAsync<T>(T @event, string routekey, CancellationToken cancellationToken = default);
+}
+
+```
