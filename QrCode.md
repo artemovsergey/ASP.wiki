@@ -1,5 +1,3 @@
-# QRCode
-
 ```Csharp
 public sealed class QRCodeGeneratorService : IQRCodeGeneratorService
 {
