@@ -1,6 +1,3 @@
-```chsarp
-# SecurityMiddleware
-
 ```csharp
 public static class SecurityMiddlewares
 {
@@ -21,5 +18,4 @@ public static class SecurityMiddlewares
         return app;
     }
 }
-```
 ```
