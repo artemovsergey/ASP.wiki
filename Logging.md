@@ -35,3 +35,19 @@ appsettings.json
   "Enrich": [ "FromLogContext", "WithMachineName", "WithThreadId" ]
 },
 ```
+
+# LoggingService
+
+```csharp
+public static class LoggingServices
+{
+    public static ILoggingBuilder AddLoggingServices(this ILoggingBuilder builder, IConfiguration config)
+    {
+        builder.AddConfiguration(config.GetSection("Logging"))
+            .AddConsole()
+            .AddDebug();
+
+        return builder;
+    }
+}
+```
