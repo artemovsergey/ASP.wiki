@@ -1,4 +1,4 @@
-# 1 Использовать [JsonIgnore] на коллекцию
+## 1 Использовать [JsonIgnore] на коллекцию
 
 ```cs
 public class User : Base
@@ -25,7 +25,7 @@ public class Micropost : Base
 }
 ```
 
-# 2 Настройка сериализатора
+## 2 Настройка сериализатора
 
 ```cs
 public static class ControllerService
@@ -46,9 +46,9 @@ public static class ControllerService
 }
 ```
 
-# 3 Dto 
+## 3 Dto 
 
-# 4 Анонимные типы
+## 4 Анонимные типы
 
 ```cs
 public List<object> GetMicropostsByUser(int id)
