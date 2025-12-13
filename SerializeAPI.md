@@ -1,4 +1,25 @@
-# SerializeService
+# ControllerService
+
+```csharp
+public static class ControllerServices
+{
+    public static IServiceCollection AddControllerServices(this IServiceCollection services)
+    {
+        services
+            .AddControllers()
+            .AddJsonOptions(options =>
+            {
+                options.JsonSerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.CamelCase;
+                options.JsonSerializerOptions.WriteIndented = true;
+                options.JsonSerializerOptions.Converters.Add(new JsonStringEnumConverter());
+            });
+
+        return services;
+    }
+}
+```
+
+# SerializeService для minimalAPI
 
 ```Csharp
 public static class SerializeServices
