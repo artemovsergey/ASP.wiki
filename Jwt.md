@@ -1,9 +1,6 @@
-# Пакет
-
-`Microsoft.AspNetCore.Authentication.JwtBearer`
-
-
 # Jwt for develop only
+
+- пакет `Microsoft.AspNetCore.Authentication.JwtBearer`
 
 Это не подойдет для нормальной авторизации, только для проверки точек
 
