@@ -1,19 +1,30 @@
-# EnumTypeSchemaFilter
+# ⚠️ Внимание: Microsoft.OpenApi v2.x
+
+**Все коды ниже НЕ РАБОТАЮТ с Microsoft.OpenApi v2.x + Swashbuckle v10+**
+
+Что изменилось:
+| Тип v1.x | Статус в v2.x |
+|----------|---------------|
+| `IDocumentFilter` / `ISchemaFilter` / `IOperationFilter` | **Удалены** — используйте `Microsoft.AspNetCore.OpenApi` transformers |
+| `IOpenApiAny`, `OpenApiString`, `OpenApiObject`, `OpenApiInteger`, `OpenApiBoolean`, `OpenApiNull` | **Удалены** |
+| `IOpenApiSchema.Type` (set) | **Read-only** — `JsonSchemaType?` |
+| `IOpenApiSchema.Enum` (set) | **Read-only** — `IList<JsonNode>` |
+| `IOpenApiSchema.Format` (set) | **Read-only** |
+
+**Вместо фильтров:**
+- Для enum → `JsonStringEnumConverter` в `ConfigureHttpJsonOptions`
+- Для примеров → `IExamplesProvider<T>` от Swashbuckle (пакет `Swashbuckle.AspNetCore.Annotations`)
+- Для кастомизации схем → `SchemaGeneratorOptions` в `AddSwaggerGen`
+- Для кастомизации документа → `Microsoft.AspNetCore.OpenApi.OpenApiOptions.Transformer`
+
+---
+
+# EnumTypeSchemaFilter (DEPRECATED — не работает в v2.x)
 
 ```csharp
 public class EnumTypesSchemaFilter : ISchemaFilter
 {
-    // ReSharper disable once NotAccessedField.Local
-    private readonly string? _xmlPath;
-
-    // ReSharper disable once UnusedMember.Global
-    public EnumTypesSchemaFilter() { }
-
-    public EnumTypesSchemaFilter(string xmlPath)
-    {
-        _xmlPath = xmlPath;
-    }
-
+    // ...
     public void Apply(OpenApiSchema schema, SchemaFilterContext context)
     {
         if (context.Type.IsEnum)
@@ -28,41 +39,16 @@ public class EnumTypesSchemaFilter : ISchemaFilter
 }
 ```
 
-
-# SwaggerFilters
+# SwaggerFilters (DEPRECATED — не работает в v2.x)
 
 ```csharp
 public class EnumDocumentFilter : IDocumentFilter
 {
     public void Apply(OpenApiDocument swaggerDoc, DocumentFilterContext context)
     {
-        var xmlPath = Path.Combine(
-            AppContext.BaseDirectory,
-            $"{Assembly.GetExecutingAssembly().GetName().Name}.xml"
-        );
-        if (!File.Exists(xmlPath))
-            return;
-        var xmlDoc = XDocument.Load(xmlPath);
-
-        foreach (var type in Assembly.GetExecutingAssembly().GetTypes().Where(t => t.IsEnum))
-        {
-            if (!context.SchemaRepository.Schemas.TryGetValue(type.Name, out var schema))
-                continue;
-
-            // Подставляем summary enum из XML
-            var fullName = type.FullName!.Replace("+", ".");
-            var member = xmlDoc
-                .Descendants("member")
-                .FirstOrDefault(m => m.Attribute("name")?.Value == $"T:{fullName}");
-            schema.Description = member?.Element("summary")?.Value.Trim();
-
-            // Переключаем тип на string и ставим enum имена
-            schema.Type = "string";
-            schema.Format = null;
-            schema.Enum = type.GetEnumNames()
-                .Select(n => (IOpenApiAny)new OpenApiString(n))
-                .ToList<IOpenApiAny>();
-        }
+        // ...
+        schema.Type = "string";    // Ошибка: IOpenApiSchema.Type read-only
+        schema.Enum = ...;         // Ошибка: IOpenApiSchema.Enum read-only
     }
 }
 
@@ -70,51 +56,27 @@ public class ErrorResponseSchemaFilter : ISchemaFilter
 {
     public void Apply(OpenApiSchema schema, SchemaFilterContext context)
     {
-        if (
-            context.Type.IsGenericType
-            && context.Type.GetGenericTypeDefinition() == typeof(MbResult<>)
-        )
+        // Ошибка: OpenApiObject, OpenApiString, OpenApiBoolean, OpenApiNull не существуют в v2.x
+        schema.Example = new OpenApiObject
         {
-            schema.Example = new OpenApiObject
-            {
-                ["isSuccess"] = new OpenApiBoolean(false),
-                ["value"] = new OpenApiNull(),
-                ["error"] = new OpenApiString("Validation failed: currency is not supported."),
-            };
-        }
+            ["isSuccess"] = new OpenApiBoolean(false),
+            ["value"] = new OpenApiNull(),
+            ["error"] = new OpenApiString("..."),
+        };
     }
 }
 
-// ReSharper disable once ClassNeverInstantiated.Global
 public class ErrorResponseOperationFilter : IOperationFilter
 {
     public void Apply(OpenApiOperation operation, OperationFilterContext context)
     {
-        var statusCodes = new Dictionary<string, (string Message, string Detail)>
+        // Ошибка: OpenApiObject, OpenApiInteger, OpenApiString не существуют в v2.x
+        mediaType.Example = new OpenApiObject
         {
-            ["400"] = ("Invalid request", "Параметры запроса невалидны"),
-            ["401"] = ("Unauthorized", "Пользователь не аутентифицирован"),
-            ["404"] = ("Resource not found", "Запрашиваемый ресурс не найден"),
-            ["412"] = ("Precondition failed", "Несогласованное состояние объекта"),
-            ["500"] = ("Internal server error", "Внутренняя ошибка сервера"),
+            ["isSuccess"] = new OpenApiBoolean(false),
+            ["value"] = null,
+            ["error"] = new OpenApiString("..."),
         };
-
-        foreach (var (code, (message, detail)) in statusCodes)
-        {
-            if (
-                operation.Responses.TryGetValue(code, out var response)
-                && response.Content.TryGetValue("application/json", out var mediaType)
-            )
-            {
-                mediaType.Example = new OpenApiObject
-                {
-                    ["isSuccess"] = new OpenApiBoolean(false),
-                    ["value"] = null,
-                    ["error"] = new OpenApiString($"{message}: {detail}"),
-                };
-            }
-        }
     }
 }
-
 ```

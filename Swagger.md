@@ -2,125 +2,54 @@
 
 ```xml
   <ItemGroup>
-    <PackageReference Include="Swashbuckle.AspNetCore" Version="8.1.2" />
-    <PackageReference Include="Swashbuckle.AspNetCore.Annotations" Version="8.1.1" />
-    <PackageReference Include="Swashbuckle.AspNetCore.Filters" Version="8.0.2" />
+    <PackageReference Include="Swashbuckle.AspNetCore" Version="10.2.3" />
+    <PackageReference Include="Swashbuckle.AspNetCore.Annotations" Version="10.2.3" />
   </ItemGroup>
 ```
 
 # Swagger Services
+
+В Swashbuckle v10 + Microsoft.OpenApi v2.x интерфейсы `IDocumentFilter`, `ISchemaFilter`, `IOperationFilter` **удалены**.  
+Типы `OpenApiObject`, `OpenApiString`, `OpenApiInteger`, `IOpenApiAny` — **удалены** из Microsoft.OpenApi v2.x.
 
 ```Csharp
 public static class SwaggerServices
 {
     public static IServiceCollection AddSwaggerServices(this IServiceCollection services)
     {
+        services.AddEndpointsApiExplorer();
         services.AddSwaggerGen(c =>
         {
             var xmlFile = $"{Assembly.GetExecutingAssembly().GetName().Name}.xml";
             var xmlPath = Path.Combine(AppContext.BaseDirectory, xmlFile);
-
-            c.IncludeXmlComments(xmlPath);
-            c.UseAllOfToExtendReferenceSchemas();
-
-            c.SwaggerDoc(
-                "api",
-                new OpenApiInfo
-                {
-                    Title = "Банковские счета",
-                    Version = "v1",
-                    Description = "Микросервис для управления банковскими счетами",
-                    Contact = new OpenApiContact
-                    {
-                        Url = new Uri("https://github.com/artemovsergey/ModuleBankApp"),
-                        Email = "artik3314@gmail.com",
-                    },
-                }
-            );
+            if (File.Exists(xmlPath))
+                c.IncludeXmlComments(xmlPath);
 
             c.SwaggerDoc(
-                "events",
+                "v1",
                 new OpenApiInfo
                 {
-                    Title = "События предметной области",
+                    Title = "My API",
                     Version = "v1",
-                    Description = "Контракты событий (EventBus) для интеграции",
+                    Description = "API description",
                 }
             );
-
-            c.DocumentFilter<EnumDocumentFilter>();
-
-            // фильтруем, какие endpoints попадают в какой документ
-            c.DocInclusionPredicate(
-                (docName, apiDesc) =>
-                {
-                    if (docName == "api")
-                    {
-                        // в API идут все, кроме событий
-                        return !apiDesc
-                            .ActionDescriptor.EndpointMetadata.OfType<TagsAttribute>()
-                            .Any(t => t.Tags.Contains("Events"));
-                    }
-
-                    if (docName == "events")
-                    {
-                        // в Events идут только помеченные тегом "Events"
-                        if (
-                            apiDesc
-                                .ActionDescriptor.EndpointMetadata.OfType<TagsAttribute>()
-                                .Any(t => t.Tags.Contains("Events"))
-                        )
-                        {
-                            return true;
-                        }
-
-                        // или если вход/выход реализует IEvent
-                        var returnType = apiDesc
-                            .ActionDescriptor.EndpointMetadata.OfType<ProducesResponseTypeAttribute>()
-                            .Select(a => a.Type)
-                            .FirstOrDefault();
-
-                        if (returnType != null && typeof(IEvent).IsAssignableFrom(returnType))
-                            return true;
-                    }
-
-                    return false;
-                }
-            );
-
-            c.EnableAnnotations();
-
-            c.SchemaFilter<ErrorResponseSchemaFilter>();
-            c.SchemaFilter<EnumTypesSchemaFilter>(xmlPath);
-            c.OperationFilter<ErrorResponseOperationFilter>();
 
             c.AddSecurityDefinition(
                 "Bearer",
                 new OpenApiSecurityScheme
                 {
-                    Description = "Authorization using jwt token. Example: \"Bearer {token}\"",
-                    Name = "Authorization",
-                    In = ParameterLocation.Header,
-                    Type = SecuritySchemeType.ApiKey,
+                    Type = SecuritySchemeType.Http,
+                    Scheme = "bearer",
+                    BearerFormat = "JWT",
+                    Description = "Введите JWT токен. Пример: eyJhbGciOiJIUzI1NiIs...",
                 }
             );
 
-            c.AddSecurityRequirement(
-                new OpenApiSecurityRequirement
-                {
-                    {
-                        new OpenApiSecurityScheme
-                        {
-                            Reference = new OpenApiReference
-                            {
-                                Type = ReferenceType.SecurityScheme,
-                                Id = "Bearer",
-                            },
-                        },
-                        []
-                    },
-                }
-            );
+            c.AddSecurityRequirement(_ => new OpenApiSecurityRequirement
+            {
+                { new OpenApiSecuritySchemeReference("Bearer"), [] },
+            });
         });
 
         return services;
@@ -128,74 +57,40 @@ public static class SwaggerServices
 }
 ```
 
-# Swagger Middlewares
+# Enum как string в Swagger
+
+В Microsoft.OpenApi v2.x `IOpenApiSchema` — immutable (read-only).  
+Чтобы enum отображались как `string` со списком значений, используйте `JsonStringEnumConverter`:
 
 ```Csharp
-public static class SwaggerMiddlewares
+using System.Text.Json.Serialization;
+
+services.ConfigureHttpJsonOptions(options =>
 {
-    public static WebApplication UseSwaggerMiddleware(this WebApplication app)
-    {
-        app.UseSwagger();
-        app.UseSwaggerUI(c =>
-        {
-            c.SwaggerEndpoint("/swagger/v1/swagger.json", "Крестики-Нолики API");
-            c.RoutePrefix = string.Empty;
-        });
-        
-        app.MapOpenApi();
-        
-        return app;
-    }
-}
+    options.SerializerOptions.Converters.Add(new JsonStringEnumConverter());
+});
+services.AddControllers().AddJsonOptions(options =>
+{
+    options.JsonSerializerOptions.Converters.Add(new JsonStringEnumConverter());
+});
 ```
 
-# Filters
+Swagger автоматически подхватит enum из JSON-сериализации.
+
+# ErrorResponse примеры
 
 ```Csharp
-// Фильтр для добавления примеров ErrorResponse
-public class ErrorResponseSchemaFilter : ISchemaFilter
+// Вместо OperationFilter используйте примеры в SwaggerExamples/
+public class ErrorResponseExample : IExamplesProvider<ErrorResponse>
 {
-    public void Apply(OpenApiSchema schema, SchemaFilterContext context)
+    public ErrorResponse GetExamples()
     {
-        if (context.Type == typeof(ErrorResponse))
+        return new ErrorResponse
         {
-            schema.Example = new OpenApiObject
-            {
-                ["statusCode"] = new OpenApiString("400"),
-                ["message"] = new OpenApiString("Invalid request"),
-                ["detail"] = new OpenApiString("The 'id' parameter must be a positive number")
-            };
-        }
-    }
-}
-
-
-public class ErrorResponseOperationFilter : IOperationFilter
-{
-    public void Apply(OpenApiOperation operation, OperationFilterContext context)
-    {
-        var statusCodes = new Dictionary<string, (string Message, string Detail)>
-        {
-            ["400"] = ("Invalid request", "The 'id' parameter must be a positive number"),
-            ["404"] = ("Resource not found", "The requested resource was not found"),
-            ["409"] = ("Conflict", "Поле занято"),
-            ["412"] = ("Precondition failed", "Несогласованное состояние объекта Game"),
-            ["500"] = ("Internal server error", "An unexpected error occurred")
+            StatusCode = "400",
+            Message = "Invalid request",
+            Detail = "Параметры запроса невалидны"
         };
-
-        foreach (var (code, (message, detail)) in statusCodes)
-        {
-            if (operation.Responses.TryGetValue(code, out var response) &&
-                response.Content.TryGetValue("application/json", out var mediaType))
-            {
-                mediaType.Example = new OpenApiObject
-                {
-                    ["statusCode"] = new OpenApiInteger(int.Parse(code)),
-                    ["message"] = new OpenApiString(message),
-                    ["detail"] = new OpenApiString(detail)
-                };
-            }
-        }
     }
 }
 ```
@@ -205,15 +100,12 @@ public class ErrorResponseOperationFilter : IOperationFilter
 ```csharp
 public static class SwaggerMiddleware
 {
-    // ReSharper disable once UnusedMethodReturnValue.Global
     public static WebApplication UseSwaggerMiddleware(this WebApplication app)
     {
-        //app.MapOpenApi();
         app.UseSwagger();
         app.UseSwaggerUI(c =>
         {
-            c.SwaggerEndpoint("/swagger/api/swagger.json", "Банковские счета v1");
-            c.SwaggerEndpoint("/swagger/events/swagger.json", "События v1");
+            c.SwaggerEndpoint("/swagger/v1/swagger.json", "API v1");
         });
 
         return app;
